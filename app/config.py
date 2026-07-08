@@ -17,7 +17,8 @@ class Settings(BaseSettings):
     # LangSmith settings.
     langsmith_api_key: str
     langsmith_endpoint: str
-    langsmith_project: str     
+    langsmith_project: str 
+    langsmith_tracing: str   
     
     #app Environment settings. 
     app_env: str = "development"
