@@ -7,7 +7,7 @@ from typing import Optional
 from typing_extensions import TypedDict, Annotated
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
-from langchain_openrouter import ChatOpenRouter
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
 from langsmith import traceable
 
@@ -39,19 +39,19 @@ class ProductionAgent:
     def __init__(self):
         settings = get_settings()
 
-        self.primary_llm = ChatOpenRouter(
+        self.primary_llm = ChatGoogleGenerativeAI(
             model=settings.primary_model,
             temperature=0,
             timeout=30,
             max_retries=0,  # We handle retries ourselves
-            api_key=settings.openrouter_api_key,
+            google_api_key=settings.gemini_api_key,
         )
-        self.fallback_llm = ChatOpenRouter(
+        self.fallback_llm = ChatGoogleGenerativeAI(
             model=settings.fallback_model,
             temperature=0,
             timeout=30,
             max_retries=0,
-            api_key=settings.openrouter_api_key,
+            google_api_key=settings.gemini_api_key,
         )
         self.max_retries = settings.max_retries
         self.graph = self._build_graph()

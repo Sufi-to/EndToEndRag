@@ -35,7 +35,7 @@ def test_health_response_uses_environment_field_and_accepts_legacy_typo() -> Non
 
 def test_settings_is_production_property() -> None:
     settings = Settings(
-        openrouter_api_key="openrouter-key",
+        gemini_api_key="gemini-key",
         langsmith_api_key="langsmith-key",
         langsmith_endpoint="https://api.smith.langchain.com",
         langsmith_project="endtoendrag",
@@ -47,8 +47,10 @@ def test_settings_is_production_property() -> None:
 
 def test_settings_requires_missing_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
-        "OPENROUTER_API_KEY",
-        "openrouter_api_key",
+        "GEMINI_API_KEY",
+        "gemini_api_key",
+        "GOOGLE_API_KEY",
+        "google_api_key",
         "LANGSMITH_API_KEY",
         "langsmith_api_key",
         "LANGSMITH_ENDPOINT",
@@ -60,3 +62,14 @@ def test_settings_requires_missing_secrets(monkeypatch: pytest.MonkeyPatch) -> N
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+def test_settings_accepts_google_api_key_alias() -> None:
+    settings = Settings(
+        google_api_key="google-key",
+        langsmith_api_key="langsmith-key",
+        langsmith_endpoint="https://api.smith.langchain.com",
+        langsmith_project="endtoendrag",
+    )
+
+    assert settings.gemini_api_key == "google-key"
