@@ -44,14 +44,14 @@ class ProductionAgent:
             temperature=0,
             timeout=30,
             max_retries=0,  # We handle retries ourselves
-            google_api_key=settings.gemini_api_key,
+            api_key=settings.gemini_api_key,
         )
         self.fallback_llm = ChatGoogleGenerativeAI(
             model=settings.fallback_model,
             temperature=0,
             timeout=30,
             max_retries=0,
-            google_api_key=settings.gemini_api_key,
+            api_key=settings.gemini_api_key,
         )
         self.max_retries = settings.max_retries
         self.graph = self._build_graph()

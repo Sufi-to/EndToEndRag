@@ -12,14 +12,15 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     #LLM settings.
 
-    gemini_api_key: str = Field(
-        validation_alias=AliasChoices(
-            "GEMINI_API_KEY",
-            "gemini_api_key",
-            "GOOGLE_API_KEY",
-            "google_api_key",
-        )
-    )
+    # gemini_api_key: str = Field(
+    #     validation_alias=AliasChoices(
+    #         "GEMINI_API_KEY",
+    #         "gemini_api_key",
+    #         "GOOGLE_API_KEY",
+    #         "google_api_key",
+    #     )
+    # )
+    gemini_api_key: str 
     primary_model: str = "gemini-2.5-flash-lite"
     fallback_model: str = "gemini-2.5-flash-lite"
     
