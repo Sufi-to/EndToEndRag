@@ -26,7 +26,12 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 300
     max_retries: int = 3
     
-    model_config = {"env_file": ".env", "extra": "ignore"}
+    model_config = {
+        "env_file": ".env",
+        "env_ignore_empty": True,
+        "extra": "ignore",
+    }
+
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"

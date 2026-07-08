@@ -30,7 +30,7 @@ class ChatResponse(BaseModel):
     model_used: str
     cached: bool = False
     processing_time_ms: float
-    timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     
 
 
@@ -38,9 +38,9 @@ class HealthResponse(BaseModel):
     """Health check response model"""
 
     status: str = "healthy"
-    enviroment: str
+    environment: str
     version: str = "1.0.0"
-    checks: dict = {}
+    checks: dict[str, str] = Field(default_factory=dict)
     
 
 class MetricResponse(BaseModel):
