@@ -3,21 +3,32 @@ This module contains the configuration settings for the application.
 It uses Pydantic's BaseSettings to load settings from environment variables."""
 
 
-from pydantic_settings import BaseSettings
 from functools import lru_cache
+
+from pydantic import AliasChoices, Field
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
     #LLM settings.
-    
-    openrouter_api_key: str
-    primary_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
-    fallback_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+
+    # gemini_api_key: str = Field(
+    #     validation_alias=AliasChoices(
+    #         "GEMINI_API_KEY",
+    #         "gemini_api_key",
+    #         "GOOGLE_API_KEY",
+    #         "google_api_key",
+    #     )
+    # )
+    gemini_api_key: str 
+    primary_model: str = "gemini-2.5-flash-lite"
+    fallback_model: str = "gemini-2.5-flash-lite"
     
     # LangSmith settings.
     langsmith_api_key: str
     langsmith_endpoint: str
-    langsmith_project: str     
+    langsmith_project: str 
+    langsmith_tracing: str   
     
     #app Environment settings. 
     app_env: str = "development"

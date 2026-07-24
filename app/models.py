@@ -40,10 +40,10 @@ class HealthResponse(BaseModel):
     status: str = "healthy"
     environment: str
     version: str = "1.0.0"
-    checks: dict[str, str] = Field(default_factory=dict)
+    checks: dict = {}
     
 
-class MetricResponse(BaseModel):
+class MetricsResponse(BaseModel):
     """Metrics endpoint model"""
 
     total_requests: int
