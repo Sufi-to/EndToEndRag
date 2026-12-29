@@ -1,119 +1,52 @@
-"""
-Response Caching Layer
-In-memory cache with TTL for LLM response deduplication.
-"""
+"""In-memory answer cache with a TTL and a size limit (least recently used goes first)."""
 
 import hashlib
 import time
-from typing import Optional
+from collections import OrderedDict
+from typing import Any
 
 
 class ResponseCache:
-    """
-    In-memory response cache with TTL (time-to-live).
+    """Process-local. Swap for Redis when running more than one replica."""
 
-    In production, replace this with Redis for:
-    - Persistence across restarts
-    - Shared cache across multiple instances
-    - Built-in TTL management
-    """
-
-    def __init__(self, ttl_seconds: int = 300):
+    def __init__(self, ttl_seconds: float = 300, max_entries: int = 1000):
         self.ttl = ttl_seconds
-        self._cache: dict[str, dict] = {}
+        self.max_entries = max_entries
+        self._entries: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self._hits = 0
         self._misses = 0
 
-    def _make_key(self, query: str) -> str:
-        """Create a cache key from the normalized query."""
-        normalized = query.lower().strip()
-        return hashlib.sha256(normalized.encode()).hexdigest()
+    @staticmethod
+    def _key(query: str, namespace: str) -> str:
+        normalized = " ".join(query.lower().split())
+        return hashlib.sha256(f"{namespace}\0{normalized}".encode()).hexdigest()
 
-    # 'What is Python?' and 'what is python?'
-
-    def get(self, query: str) -> Optional[str]:
-        """
-        Get cached response if it exists and hasn't expired.
-        Returns None on cache miss.
-        """
-        key = self._make_key(query)
-
-        if key in self._cache:
-            entry = self._cache[key]
-            # Check TTL
-            if time.time() - entry["timestamp"] < self.ttl:
+    def get(self, query: str, namespace: str = "") -> Any | None:
+        key = self._key(query, namespace)
+        entry = self._entries.get(key)
+        if entry is not None:
+            stored_at, value = entry
+            if time.monotonic() - stored_at < self.ttl:
+                self._entries.move_to_end(key)
                 self._hits += 1
-                return entry["response"]
-            else:
-                # Expired - remove it
-                del self._cache[key]
-
+                return value
+            del self._entries[key]
         self._misses += 1
         return None
 
-    def set(self, query: str, response: str) -> None:
-        """Cache a response."""
-        key = self._make_key(query)
-        self._cache[key] = {
-            "response": response,
-            "timestamp": time.time(),
-            "query": query,
-        }
+    def set(self, query: str, value: Any, namespace: str = "") -> None:
+        key = self._key(query, namespace)
+        self._entries[key] = (time.monotonic(), value)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
 
     @property
-    def stats(self) -> dict:
-        """Cache performance statistics."""
+    def stats(self) -> dict[str, Any]:
         total = self._hits + self._misses
-        hit_rate = self._hits / total if total > 0 else 0.0
         return {
             "hits": self._hits,
             "misses": self._misses,
-            "hit_rate": f"{hit_rate:.1%}",
-            "cached_entries": len(self._cache),
+            "hit_rate": round(self._hits / total, 4) if total else 0.0,
+            "cached_entries": len(self._entries),
         }
-
-
-
-
-
-
-# uv run python -c "
-# import time
-# from app.cache import ResponseCache
-
-# cache = ResponseCache(ttl_seconds=3)  # Short TTL for demo
-
-# print('=== CACHE DEMO ===')
-# print()
-
-# # Miss
-# result = cache.get('What is Python?')
-# print(f'1. First lookup: {result}  (miss - nothing cached yet)')
-
-# # Store
-# cache.set('What is Python?', 'Python is a programming language.')
-# print(f'2. Stored response in cache')
-
-# # Hit
-# result = cache.get('What is Python?')
-# print(f'3. Second lookup: {result}  (HIT!)')
-
-# # Case insensitive
-# result = cache.get('what is python?')
-# print(f'4. Lowercase lookup: {result}  (HIT - case insensitive!)')
-
-# # Different query = miss
-# result = cache.get('What is JavaScript?')
-# print(f'5. Different query: {result}  (miss)')
-
-# # Stats
-# print(f'6. Stats: {cache.stats}')
-
-# # Wait for TTL
-# print(f'7. Waiting 4 seconds for TTL expiration...')
-# time.sleep(4)
-
-# result = cache.get('What is Python?')
-# print(f'8. After TTL: {result}  (miss - expired!)')
-# print(f'9. Final stats: {cache.stats}')
-# "

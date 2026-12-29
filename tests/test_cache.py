@@ -1,40 +1,38 @@
-#uv run python -c "
 import time
+
 from app.cache import ResponseCache
 
-cache = ResponseCache(ttl_seconds=3)  # Short TTL for demo
 
-print('=== CACHE DEMO ===')
-print()
+def test_hit_ignores_case_and_spacing():
+    cache = ResponseCache()
+    cache.set("What is Python?", "a language")
+    assert cache.get("  what is   PYTHON? ") == "a language"
+    assert cache.get("What is Java?") is None
+    assert cache.stats == {"hits": 1, "misses": 1, "hit_rate": 0.5, "cached_entries": 1}
 
-# Miss
-result = cache.get('What is Python?')
-print(f'1. First lookup: {result}  (miss - nothing cached yet)')
 
-# Store
-cache.set('What is Python?', 'Python is a programming language.')
-print(f'2. Stored response in cache')
+def test_entries_expire(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    cache = ResponseCache(ttl_seconds=10)
+    cache.set("q", "a")
+    now = 1009.9
+    assert cache.get("q") == "a"
+    now = 1010.0
+    assert cache.get("q") is None
+    assert cache.stats["cached_entries"] == 0
 
-# Hit
-result = cache.get('What is Python?')
-print(f'3. Second lookup: {result}  (HIT!)')
 
-# Case insensitive
-result = cache.get('what is python?')
-print(f'4. Lowercase lookup: {result}  (HIT - case insensitive!)')
+def test_size_is_bounded_and_drops_least_recently_used():
+    cache = ResponseCache(max_entries=2)
+    cache.set("a", 1)
+    cache.set("b", 2)
+    cache.get("a")
+    cache.set("c", 3)
+    assert (cache.get("a"), cache.get("b"), cache.get("c")) == (1, None, 3)
 
-# Different query = miss
-result = cache.get('What is JavaScript?')
-print(f'5. Different query: {result}  (miss)')
 
-# Stats
-print(f'6. Stats: {cache.stats}')
-
-# Wait for TTL
-print(f'7. Waiting 4 seconds for TTL expiration...')
-time.sleep(4)
-
-result = cache.get('What is Python?')
-print(f'8. After TTL: {result}  (miss - expired!)')
-print(f'9. Final stats: {cache.stats}')
-#"
+def test_namespaces_are_separate():
+    cache = ResponseCache()
+    cache.set("q", "old corpus", namespace="v1")
+    assert cache.get("q", namespace="v2") is None

@@ -1,63 +1,67 @@
-"""
-API Request and Response Models
-Pydantic models for input validation and response Structure
-"""
+"""API request and response models."""
+
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
-from datetime import datetime, timezone
+
 
 class ChatRequest(BaseModel):
-    """Incoming chat request"""
+    message: str = Field(min_length=1, max_length=2000)
+    # A UUID, because anyone who knows a thread id can continue that conversation.
+    thread_id: UUID = Field(
+        default_factory=uuid4,
+        description="Omit to start a conversation; send back the returned value to continue it.",
+    )
 
-    message: str = Field(
-        ...,
-        min_length=1,
-        max_length=10000,
-        description="The user's message to the agent."
-        
-    )
-    thread_id: str = Field(
-        default="default",
-        description="The ID of the conversation thread."
-    )
+
+class Source(BaseModel):
+    number: int = Field(description="Matches the [n] marker in the answer.")
+    citation: str = Field(examples=["AI Act, Article 5(1)"])
+    title: str
+    url: str
+    excerpt: str
 
 
 class ChatResponse(BaseModel):
-    """Outgoing chat response"""
-
     response: str
-    thread_id: str
-    model_used: str
-    cached: bool = False
+    sources: list[Source]
+    refused: bool = Field(description="True when the documents do not support an answer.")
+    thread_id: UUID
+    model_used: str = Field(description="primary, fallback, cache or none")
+    cached: bool
+    security_notes: list[str] = []
     processing_time_ms: float
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class SearchHit(BaseModel):
+    citation: str
+    title: str
+    url: str
+    score: float
+    excerpt: str
 
 
 class HealthResponse(BaseModel):
-    """Health check response model"""
-
-    status: str = "healthy"
+    status: str
     environment: str
-    version: str = "1.0.0"
-    checks: dict = {}
-    
+    corpus_version: str | None
+    checks: dict[str, bool]
+
 
 class MetricsResponse(BaseModel):
-    """Metrics endpoint model"""
-
     total_requests: int
     total_errors: int
-    error_rate: str
-    avg_latency_ms: float
-    cache_hit_rate: str
+    total_blocked: int
+    total_refusals: int
+    error_rate: float
+    cache_hit_rate: float
+    p50_latency_ms: float
+    p95_latency_ms: float
     total_input_tokens: int
     total_output_tokens: int
-    
+
 
 class ErrorResponse(BaseModel):
-    """Error response model"""
-
-    error: str
-    detail: str | None = None
-    request_id: str | None = None
+    detail: str

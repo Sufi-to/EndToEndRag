@@ -1,128 +1,93 @@
-"""
-Monitoring & Structured Logging
-Production-grade metrics collection and JSON logging.
-"""
+"""Structured JSON logging and in-process request metrics."""
 
-import logging
 import json
-import time
-from datetime import datetime, timezone
-from functools import wraps
-from typing import Any, Callable
+import logging
+import statistics
+from collections import deque
+from datetime import UTC, datetime
+from typing import Any
 
-
-# === Structured JSON Logger ===
 
 class JSONFormatter(logging.Formatter):
-    """Format log records as JSON for log aggregation (ELK, Datadog, etc.)."""
-
-    def format(self, record):
-        log_obj = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "timestamp": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "message": record.getMessage(),
             "module": record.module,
-            "function": record.funcName,
         }
-        # Merge any extra data attached to the record
-        if hasattr(record, "extra_data"):
-            log_obj.update(record.extra_data)
-        return json.dumps(log_obj)
-    
-def get_logger(name: str = "production-api") -> logging.Logger:
-    """Create a structured JSON logger."""
-    logger = logging.getLogger(name)
+        entry.update(getattr(record, "extra_data", {}))
+        return json.dumps(entry, default=str)
 
+
+def get_logger(name: str = "endtoendrag") -> logging.Logger:
+    logger = logging.getLogger(name)
     if not logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(JSONFormatter())
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
-
+        logger.propagate = False
     return logger
-    
 
-
-# === Metrics Collector ===
 
 class MetricsCollector:
-    """
-    Collects and aggregates application metrics.
+    """Process-local counters. Latency percentiles cover the last 1,000 served answers."""
 
-    In production, replace with Prometheus client:
-        from prometheus_client import Counter, Histogram
-    """
+    def __init__(self) -> None:
+        self.requests = 0
+        self.errors = 0
+        self.blocked = 0
+        self.refusals = 0
+        self.cache_hits = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self._latencies: deque[float] = deque(maxlen=1000)
 
-    def __init__(self):
-        self._requests_total = 0
-        self._errors_total = 0
-        self._latency_sum = 0.0
-        self._latency_count = 0
-        self._tokens_input = 0
-        self._tokens_output = 0
-        self._cache_hits = 0
-        self._cache_misses = 0
-
-    def record_request(
+    def record_answer(
         self,
         latency_ms: float,
+        *,
         input_tokens: int = 0,
         output_tokens: int = 0,
-        error: bool = False,
-        cache_hit: bool = False,
-    ):
-        """Record a single request's metrics."""
-        self._requests_total += 1
-        self._latency_sum += latency_ms
-        self._latency_count += 1
-        self._tokens_input += input_tokens
-        self._tokens_output += output_tokens
+        cached: bool = False,
+        refused: bool = False,
+    ) -> None:
+        self.requests += 1
+        self.cache_hits += cached
+        self.refusals += refused
+        self.input_tokens += input_tokens
+        self.output_tokens += output_tokens
+        self._latencies.append(latency_ms)
 
-        if error:
-            self._errors_total += 1
-        if cache_hit:
-            self._cache_hits += 1
-        else:
-            self._cache_misses += 1
+    def record_error(self) -> None:
+        self.requests += 1
+        self.errors += 1
+
+    def record_blocked(self) -> None:
+        self.requests += 1
+        self.blocked += 1
 
     @property
-    def summary(self) -> dict:
-        """Compute summary metrics."""
-        avg_latency = (
-            self._latency_sum / self._latency_count
-            if self._latency_count > 0 else 0.0
-        )
-        error_rate = (
-            self._errors_total / self._requests_total
-            if self._requests_total > 0 else 0.0
-        )
-        cache_total = self._cache_hits + self._cache_misses
-        cache_hit_rate = (
-            self._cache_hits / cache_total
-            if cache_total > 0 else 0.0
-        )
+    def summary(self) -> dict[str, Any]:
+        def rate(n: int) -> float:
+            return round(n / self.requests, 4) if self.requests else 0.0
 
+        latencies = list(self._latencies)
+        p95 = (
+            statistics.quantiles(latencies, n=20, method="inclusive")[-1]
+            if len(latencies) > 1
+            else sum(latencies)
+        )
         return {
-            "total_requests": self._requests_total,
-            "total_errors": self._errors_total,
-            "error_rate": f"{error_rate:.2%}",
-            "avg_latency_ms": round(avg_latency, 2),
-            "cache_hit_rate": f"{cache_hit_rate:.2%}",
-            "total_input_tokens": self._tokens_input,
-            "total_output_tokens": self._tokens_output,
+            "total_requests": self.requests,
+            "total_errors": self.errors,
+            "total_blocked": self.blocked,
+            "total_refusals": self.refusals,
+            "error_rate": rate(self.errors),
+            "cache_hit_rate": rate(self.cache_hits),
+            "p50_latency_ms": round(statistics.median(latencies), 2) if latencies else 0.0,
+            "p95_latency_ms": round(p95, 2),
+            "total_input_tokens": self.input_tokens,
+            "total_output_tokens": self.output_tokens,
         }
-
-
-# === Request Timer (utility) ===
-
-class RequestTimer:
-    """Context manager for timing requests."""
-
-    def __enter__(self):
-        self.start = time.time()
-        return self
-
-    def __exit__(self, *args):
-        self.elapsed_ms = (time.time() - self.start) * 1000
-        
-        

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask the EU AI Act and GDPR</title>
+<style>
+:root { color-scheme: light dark; --bg: #fff; --fg: #1b2330; --muted: #5b6676; --line: #d5dae1; --soft: #f3f5f8; --accent: #1d4f91; --on-accent: #fff; --error: #a32116; }
+@media (prefers-color-scheme: dark) { :root { --bg: #14181e; --fg: #e6e9ee; --muted: #a0aaba; --line: #343c48; --soft: #1e242d; --accent: #8db8f2; --on-accent: #10151c; --error: #ff9c90; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, sans-serif; }
+main { max-width: 720px; min-height: 100vh; margin: 0 auto; padding: 32px 20px 0; display: flex; flex-direction: column; }
+h1 { font-size: 1.5rem; margin: 0; line-height: 1.25; }
+header p { color: var(--muted); margin: 6px 0 20px; }
+a { color: var(--accent); }
+button { font: inherit; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#examples { display: grid; gap: 8px; }
+#examples button { text-align: left; color: var(--fg); background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
+#log { flex: 1; }
+.question { margin: 28px 0 10px; font-weight: 600; overflow-wrap: anywhere; }
+.answer { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.answer a { text-decoration: none; font-size: .85em; }
+.error { color: var(--error); }
+.waiting, .meta { color: var(--muted); }
+.meta { font-size: .85rem; margin: 10px 0 0; }
+.sources { list-style: none; padding: 0; margin: 14px 0 0; border-top: 1px solid var(--line); }
+.sources li { border-bottom: 1px solid var(--line); padding: 8px 0; }
+.sources li:target { background: var(--soft); }
+.sources summary { cursor: pointer; }
+.sources blockquote { margin: 8px 0; color: var(--muted); font-size: .93rem; white-space: pre-wrap; }
+form { position: sticky; bottom: 0; background: var(--bg); padding: 20px 0; display: flex; gap: 8px; }
+input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--muted); border-radius: 8px; padding: 10px 12px; }
+form button { background: var(--accent); color: var(--on-accent); border: 0; border-radius: 8px; padding: 10px 18px; }
+form button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Ask the EU AI Act and GDPR</h1>
+    <p>Every answer cites the article it comes from. If the text doesn't support an answer, you'll be told so. This is not legal advice.</p>
+  </header>
+  <div id="examples">
+    <button type="button">Which AI practices are banned outright?</button>
+    <button type="button">How quickly must a data breach be reported?</button>
+    <button type="button">Do chatbots have to tell people they are talking to an AI?</button>
+  </div>
+  <div id="log" aria-live="polite"></div>
+  <form>
+    <input name="q" aria-label="Your question" placeholder="Ask a question" maxlength="2000" autocomplete="off" required>
+    <button>Ask</button>
+  </form>
+</main>
+<script>
+const log = document.querySelector("#log"), form = document.querySelector("form");
+const examples = document.querySelector("#examples"), send = form.querySelector("button");
+let threadId, turn = 0;
+
+// Everything is added as text, never as HTML, so model output cannot inject markup.
+function add(parent, tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+function render(box, data, id) {
+  const answer = add(box, "p", "answer");
+  for (const part of data.response.split(/(\[\d+\])/)) {
+    const marker = part.match(/^\[(\d+)\]$/);
+    if (marker) add(answer, "a", "", part).href = `#s${id}-${marker[1]}`;
+    else answer.append(part);
+  }
+  if (data.sources.length) {
+    const list = add(box, "ol", "sources");
+    for (const source of data.sources) {
+      const item = add(list, "li");
+      item.id = `s${id}-${source.number}`;
+      const details = add(item, "details");
+      add(details, "summary", "", `[${source.number}] ${source.citation}${source.title ? ": " + source.title : ""}`);
+      add(details, "blockquote", "", source.excerpt);
+      const link = add(details, "a", "", "Read it on EUR-Lex");
+      link.href = source.url; link.target = "_blank"; link.rel = "noopener";
+    }
+  }
+  const notes = [data.cached ? "Cached answer" : "", ...data.security_notes].filter(Boolean);
+  if (notes.length) add(box, "p", "meta", notes.join(" · "));
+}
+
+async function ask(question) {
+  const id = ++turn;
+  examples.hidden = true;
+  examples.style.display = "none";
+  send.disabled = true;
+  add(log, "p", "question", question).scrollIntoView({ block: "start" });
+  const box = add(log, "div"), waiting = add(box, "p", "waiting", "Searching the regulations…");
+  try {
+    const reply = await fetch("chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: question, thread_id: threadId }),
+    });
+    const data = await reply.json().catch(() => ({}));
+    waiting.remove();
+    if (!reply.ok) throw new Error(typeof data.detail === "string" ? data.detail : "The request failed. Please try again.");
+    threadId = data.thread_id;
+    render(box, data, id);
+  } catch (error) {
+    waiting.remove();
+    add(box, "p", "error", error instanceof TypeError ? "Can't reach the server. Check your connection and try again." : error.message);
+  }
+  send.disabled = false;
+  form.q.focus();
+}
+
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const question = form.q.value.trim();
+  if (!question || send.disabled) return;
+  form.q.value = "";
+  ask(question);
+});
+examples.addEventListener("click", (event) => { if (event.target.matches("button")) ask(event.target.textContent); });
+</script>
+</body>
+</html>

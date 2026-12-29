@@ -1,251 +1,274 @@
-"""
-Production-Ready FastAPI + LangGraph Application
-
-Wires together:
-- Security pipeline (input sanitization, PII masking)
-- Response caching
-- Rate limiting (slowapi)
-- LangGraph agent (with retries + fallback)
-- Structured logging + metrics
-- LangSmith tracing
-- Health checks
-"""
+"""HTTP API: a cited question-answering service over the EU AI Act and the GDPR."""
 
 import time
-import os
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Any
 
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
-from langsmith import traceable
 from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from pydantic import SecretStr
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
-from app.config import get_settings
-from app.models import (
-    ChatRequest, ChatResponse,
-    HealthResponse, MetricsResponse, ErrorResponse,
-)
-from app.security import SecurityPipeline
+from app import security
+from app.agent import BudgetExceededError, DailyBudget, LLMUnavailableError, RagAgent
 from app.cache import ResponseCache
-from app.monitoring import get_logger, MetricsCollector, RequestTimer
-from app.agent import ProductionAgent
+from app.config import Settings, get_settings
+from app.models import (
+    ChatRequest,
+    ChatResponse,
+    ErrorResponse,
+    HealthResponse,
+    MetricsResponse,
+    SearchHit,
+    Source,
+)
+from app.monitoring import MetricsCollector, get_logger
+from app.rag.encoders import FastEmbedder, FastReranker
+from app.rag.retriever import Retriever
+from app.rag.store import PassageStore, open_pool
 
-load_dotenv()
+load_dotenv()  # LangSmith reads its settings straight from the process environment.
 
-
-
-# === Global instances (initialized in lifespan) ===
-security: SecurityPipeline = None
-cache: ResponseCache = None
-metrics: MetricsCollector = None
-agent: ProductionAgent = None
+VERSION = "2.0.0"
+STATIC = Path(__file__).parent / "static"
 logger = get_logger()
 
 
-# === Lifespan (startup/shutdown) ===
+@dataclass
+class Services:
+    agent: RagAgent
+    retriever: Any
+    cache: ResponseCache
+    corpus_version: str | None
+    ping: Callable[[], Any]
+    metrics: MetricsCollector = field(default_factory=MetricsCollector)
+
+
+def _gemini(model: str, key: SecretStr, timeout: float) -> Any:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    return ChatGoogleGenerativeAI(
+        model=model, api_key=key, temperature=0, timeout=timeout, max_retries=1
+    )
+
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    """
-    Initialize all components on startup, clean up on shutdown.
-    This is the modern FastAPI pattern (replaces @app.on_event).
-    """
-    global security, cache, metrics, agent
+async def build_services(settings: Settings) -> AsyncIterator[Services]:
+    async with open_pool(settings.database_url.get_secret_value()) as pool:
+        store = PassageStore(pool)
+        version = await store.version()
+        if version is None:
+            raise RuntimeError("The database has no corpus; run `python -m app.rag.ingest`")
+        checkpointer = AsyncPostgresSaver(pool)
+        await checkpointer.setup()
 
-    settings = get_settings()
+        retriever = Retriever(
+            store,
+            FastEmbedder(settings.embedding_model, settings.model_cache_dir),
+            FastReranker(settings.reranker_model, settings.model_cache_dir),
+            candidates=settings.candidates,
+        )
+        cache = ResponseCache(settings.cache_ttl_seconds, settings.cache_max_entries)
+        key, timeout = settings.gemini_api_key, settings.llm_timeout_seconds
+        agent = RagAgent(
+            retriever,
+            cache,
+            DailyBudget(settings.daily_llm_call_limit),
+            primary=_gemini(settings.primary_model, key, timeout) if key else None,
+            fallback=_gemini(settings.fallback_model, key, timeout) if key else None,
+            checkpointer=checkpointer,
+            cache_namespace=f"{version}:{settings.primary_model}",
+            top_k=settings.top_k,
+            min_relevance=settings.min_relevance,
+        )
 
-    logger.info("Starting production API...", extra={"extra_data": {
-        "environment": settings.app_env,
-        "primary_model": settings.primary_model,
-        "tracing_enabled": settings.langsmith_tracing,
-    }})
+        async def ping() -> None:
+            async with pool.connection(timeout=2) as conn:
+                await conn.execute("SELECT 1")
 
-    # Initialize components
-    security = SecurityPipeline()
-    cache = ResponseCache(ttl_seconds=settings.cache_ttl_seconds)
-    metrics = MetricsCollector()
-    agent = ProductionAgent()
-
-    logger.info("All components initialized. Ready to serve requests.")
-
-    yield  # App is running
-
-    # Shutdown
-    logger.info("Shutting down...", extra={"extra_data": metrics.summary})
-    
-    
-    # === Rate Limiter Setup ===
-limiter = Limiter(key_func=get_remote_address)
-
-# === FastAPI App ===
-app = FastAPI(
-    title="Production LangGraph API",
-    description="A production-ready chat API with security, caching, and observability.",
-    version="1.0.0",
-    lifespan=lifespan,
-)
-app.state.limiter = limiter
+        yield Services(agent, retriever, cache, version, ping)
 
 
-# === Exception Handlers ===
+def _excerpt(text: str, limit: int = 400) -> str:
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
 
-@app.exception_handler(RateLimitExceeded)
-async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
-    """Handle rate limit exceeded errors."""
-    logger.warning("Rate limit exceeded", extra={"extra_data": {
-        "client_ip": get_remote_address(request),
-    }})
-    return JSONResponse(
-        status_code=429,
-        content={
-            "error": "Rate limit exceeded",
-            "detail": "Too many requests. Please slow down.",
-        },
+
+def create_app(
+    build: Callable[[Settings], AbstractAsyncContextManager[Services]] = build_services,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        settings = get_settings()
+        logger.setLevel(settings.log_level.upper())
+        async with build(settings) as services:
+            app.state.services = services
+            logger.info(
+                "Ready",
+                extra={
+                    "extra_data": {
+                        "environment": settings.app_env,
+                        "corpus_version": services.corpus_version,
+                        "llm_configured": services.agent.llm_configured,
+                        "tracing": settings.langsmith_tracing,
+                    }
+                },
+            )
+            yield
+            logger.info("Shutting down", extra={"extra_data": services.metrics.summary})
+
+    app = FastAPI(
+        title="EndToEndRag",
+        description="Cited answers about the EU AI Act and the GDPR.",
+        version=VERSION,
+        lifespan=lifespan,
     )
-    
+    limiter = Limiter(key_func=get_remote_address)
+    app.state.limiter = limiter
 
-# =============================================
-# ENDPOINTS
-# =============================================
+    @app.exception_handler(RateLimitExceeded)
+    async def rate_limited(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+        return JSONResponse({"detail": "Too many requests. Please slow down."}, status_code=429)
 
-@app.post("/chat", response_model=ChatResponse)
-@limiter.limit(get_settings().rate_limit)
-@traceable(name="chat_endpoint")
-async def chat(request: Request, body: ChatRequest):
-    """
-    Main chat endpoint.
+    @app.post(
+        "/chat",
+        response_model=ChatResponse,
+        responses={c: {"model": ErrorResponse} for c in (400, 429, 500, 503)},
+    )
+    @limiter.limit(lambda: get_settings().rate_limit)
+    async def chat(request: Request, body: ChatRequest) -> ChatResponse:
+        services: Services = request.app.state.services
+        log: dict[str, Any] = {"thread_id": str(body.thread_id)}
+        started = time.perf_counter()
 
-    Flow:
-    1. Security check (injection + PII masking)
-    2. Cache lookup
-    3. LangGraph agent invoke (if cache miss)
-    4. Output validation
-    5. Cache store
-    6. Return response
-    """
-    with RequestTimer() as timer:
-        security_notes = []
+        allowed, message, notes = security.check_input(body.message)
+        if not allowed:
+            services.metrics.record_blocked()
+            logger.warning("Request blocked", extra={"extra_data": {**log, "notes": notes}})
+            raise HTTPException(400, "Your message was blocked by our security filters.")
+        if not message:
+            raise HTTPException(400, "Your message is empty.")
 
-        # ---- Step 1: Security Check ----
-        is_allowed, cleaned_message, notes = security.check_input(body.message)
-        security_notes.extend(notes)
-
-        if not is_allowed:
-            logger.warning("Request blocked by security", extra={"extra_data": {
-                "reason": notes,
-                "thread_id": body.thread_id,
-            }})
-            metrics.record_request(latency_ms=0, error=True)
-            raise HTTPException(
-                status_code=400,
-                detail="Your message was blocked by our security filters."
-            )
-
-        # ---- Step 2: Cache Lookup ----
-        cached_response = cache.get(cleaned_message)
-        if cached_response is not None:
-            metrics.record_request(latency_ms=0, cache_hit=True)
-            logger.info("Cache hit", extra={"extra_data": {
-                "thread_id": body.thread_id,
-            }})
-            return ChatResponse(
-                response=cached_response,
-                thread_id=body.thread_id,
-                model_used="cache",
-                cached=True,
-                processing_time_ms=0,
-            )
-
-        # ---- Step 3: Invoke LangGraph Agent ----
         try:
-            result = agent.invoke(cleaned_message)
-        except Exception as e:
-            logger.error(f"Agent invocation failed: {e}", extra={"extra_data": {
-                "thread_id": body.thread_id,
-                "error": str(e),
-            }})
-            metrics.record_request(latency_ms=0, error=True)
+            result = await services.agent.ask(message, str(body.thread_id))
+        except BudgetExceededError:
+            services.metrics.record_error()
+            logger.warning("Daily LLM budget reached", extra={"extra_data": log})
             raise HTTPException(
-                status_code=500,
-                detail="An error occurred while processing your request."
+                503, "The demo has reached its daily limit. Search still works; try chat tomorrow."
+            ) from None
+        except LLMUnavailableError:
+            services.metrics.record_error()
+            logger.error("No model available", extra={"extra_data": log})
+            raise HTTPException(
+                503, "The language model is unavailable. Please try again in a moment."
+            ) from None
+        except Exception as error:
+            services.metrics.record_error()
+            logger.error(
+                "Request failed",
+                extra={"extra_data": {**log, "error_type": type(error).__name__}},
             )
+            raise HTTPException(500, "Something went wrong while answering.") from error
 
-        response_text = result["response"]
-        model_used = result["model_used"]
+        elapsed = round((time.perf_counter() - started) * 1000, 2)
+        services.metrics.record_answer(
+            elapsed,
+            input_tokens=result["input_tokens"],
+            output_tokens=result["output_tokens"],
+            cached=result["cached"],
+            refused=result["refused"],
+        )
+        logger.info(
+            "Request completed",
+            extra={
+                "extra_data": {
+                    **log,
+                    "model_used": result["model_used"],
+                    "refused": result["refused"],
+                    "sources": [s["citation"] for s in result["sources"]],
+                    "notes": notes,
+                    "latency_ms": elapsed,
+                }
+            },
+        )
+        return ChatResponse(
+            response=result["answer"],
+            sources=[
+                Source(
+                    number=s["number"],
+                    citation=s["citation"],
+                    title=s["title"],
+                    url=s["url"],
+                    excerpt=_excerpt(s["content"]),
+                )
+                for s in result["sources"]
+            ],
+            refused=result["refused"],
+            thread_id=body.thread_id,
+            model_used=result["model_used"],
+            cached=result["cached"],
+            security_notes=notes,
+            processing_time_ms=elapsed,
+        )
 
-        # ---- Step 4: Output Validation ----
-        validated_response, output_warnings = security.check_output(response_text)
-        security_notes.extend(output_warnings)
+    @app.get("/search", response_model=list[SearchHit])
+    @limiter.limit(lambda: get_settings().rate_limit)
+    async def search(
+        request: Request,
+        q: Annotated[str, Query(min_length=1, max_length=2000)],
+        limit: Annotated[int, Query(ge=1, le=20)] = 5,
+    ) -> list[SearchHit]:
+        """Retrieval only: the passages the model would see. Works without a Gemini key."""
+        hits = await request.app.state.services.retriever.search(q, limit=limit)
+        return [
+            SearchHit(
+                citation=h.passage.citation,
+                title=h.passage.title,
+                url=h.passage.url,
+                score=round(h.score, 4),
+                excerpt=h.snippet.split("\n", 1)[1],
+            )
+            for h in hits
+        ]
 
-        # ---- Step 5: Cache Store ----
-        cache.set(cleaned_message, validated_response)
+    @app.get("/health", response_model=HealthResponse)
+    async def health(request: Request) -> JSONResponse:
+        """503 when the database is down. A missing LLM key only degrades the service."""
+        services: Services = request.app.state.services
+        try:
+            await services.ping()
+            database = True
+        except Exception:
+            database = False
+        checks = {"database": database, "llm_configured": services.agent.llm_configured}
+        body = HealthResponse(
+            status="healthy" if all(checks.values()) else "degraded" if database else "unhealthy",
+            environment=get_settings().app_env,
+            corpus_version=services.corpus_version,
+            checks=checks,
+        )
+        return JSONResponse(body.model_dump(), status_code=200 if database else 503)
 
-    # ---- Step 6: Log & Record Metrics ----
-    input_tokens = int(len(cleaned_message.split()) * 1.3)
-    output_tokens = int(len(validated_response.split()) * 1.3)
+    @app.get("/metrics", response_model=MetricsResponse)
+    async def metrics(request: Request) -> dict[str, Any]:
+        return request.app.state.services.metrics.summary
 
-    metrics.record_request(
-        latency_ms=timer.elapsed_ms,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_hit=False,
-    )
+    @app.get("/cache/stats")
+    async def cache_stats(request: Request) -> dict[str, Any]:
+        return request.app.state.services.cache.stats
 
-    if security_notes:
-        logger.info("Security notes", extra={"extra_data": {
-            "notes": security_notes,
-            "thread_id": body.thread_id,
-        }})
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(STATIC / "index.html")
 
-    logger.info("Request completed", extra={"extra_data": {
-        "thread_id": body.thread_id,
-        "model_used": model_used,
-        "latency_ms": round(timer.elapsed_ms, 2),
-    }})
-
-    return ChatResponse(
-        response=validated_response,
-        thread_id=body.thread_id,
-        model_used=model_used,
-        cached=False,
-        processing_time_ms=round(timer.elapsed_ms, 2),
-        security_notes=security_notes,
-    )
-    
-    
-    
-    
-@app.get("/health", response_model=HealthResponse)
-async def health():
-    """Health check for Docker/Kubernetes."""
-    settings = get_settings()
-
-    checks = {
-        "agent": agent is not None,
-        "security": security is not None,
-        "cache": cache is not None,
-    }
-
-    all_healthy = all(checks.values())
-
-    return HealthResponse(
-        status="healthy" if all_healthy else "degraded",
-        environment=settings.app_env,
-        checks=checks,
-    )
+    return app
 
 
-@app.get("/metrics", response_model=MetricsResponse)
-async def get_metrics():
-    """Metrics for monitoring dashboards."""
-    summary = metrics.summary
-    return MetricsResponse(**summary)
-
-
-@app.get("/cache/stats")
-async def cache_stats():
-    """Cache performance statistics."""
-    return cache.stats
+app = create_app()

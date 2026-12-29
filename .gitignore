@@ -1,4 +1,6 @@
 .venv
 .env
-copySym
 __pycache__
+.models
+.*_cache
+.coverage
