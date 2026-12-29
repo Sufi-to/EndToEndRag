@@ -1,110 +1,73 @@
-# Architecture Design
-
-## Overview
-
-EndToEndRag is a synchronous FastAPI service that accepts one chat message at
-a time and produces one Gemini response. The service composes request
-validation, security filtering, cache lookup, an in-process LangGraph agent,
-output validation, and operational telemetry.
+# Architecture
 
 ## Components
 
-| Component | Responsibility | State and boundary |
-| --- | --- | --- |
-| FastAPI application | Owns application lifecycle, routes, response schemas, and exception handling. | Runs in the API process. |
-| SlowAPI limiter | Limits `POST /chat` requests by remote IP address. | Limiter storage is process-local by default. |
-| Security pipeline | Rejects selected prompt-injection patterns, sanitizes input, masks supported PII, and validates model output. | Stateless Python components. |
-| Response cache | Stores responses under a SHA-256 hash of the normalized message. | In-memory TTL cache in the API process. |
-| ProductionAgent | Creates and invokes the LangGraph state machine. | Holds primary and fallback Gemini client instances. |
-| LangGraph workflow | Invokes the primary model, attempts fallback after an eligible failure, or produces a graceful failure response. | Per-request graph state. |
-| Gemini API | Generates model responses through `ChatGoogleGenerativeAI`. | External Google service. |
-| Monitoring | Emits JSON log records and maintains request aggregates. | In-memory metrics plus stdout logs. |
-| LangSmith | Receives traces from decorated endpoint, agent, and security operations when configured. | External observability service. |
-
-## Request Flow
-
-```mermaid
-sequenceDiagram
-    actor Client
-    participant API as FastAPI /chat
-    participant Limit as SlowAPI limiter
-    participant Security as Security pipeline
-    participant Cache as Response cache
-    participant Graph as LangGraph agent
-    participant Gemini as Gemini API
-    participant Metrics as Metrics and JSON logs
-    participant Smith as LangSmith
-
-    Client->>API: POST /chat {message, thread_id}
-    API->>Limit: enforce per-IP limit
-    Limit-->>API: allow or 429
-    API->>Smith: trace endpoint
-    API->>Security: check and sanitize input
-    alt input rejected
-        Security-->>API: blocked
-        API->>Metrics: record error
-        API-->>Client: 400
-    else input allowed
-        Security-->>API: cleaned message
-        API->>Cache: get(normalized message)
-        alt cache hit
-            Cache-->>API: response
-            API->>Metrics: record cache hit
-            API-->>Client: response with model_used=cache
-        else cache miss
-            API->>Graph: invoke(cleaned message)
-            Graph->>Smith: trace agent invocation
-            Graph->>Gemini: invoke primary model
-            alt primary model fails and fallback is eligible
-                Graph->>Gemini: invoke fallback model
-            end
-            Gemini-->>Graph: model response or failure
-            Graph-->>API: response and model marker
-            API->>Security: validate output
-            Security-->>API: validated response
-            API->>Cache: set(normalized message, response)
-            API->>Metrics: record request, latency, token estimates
-            API-->>Client: chat response
-        end
-    end
-```
-
-## Lifecycle and API Surface
-
-At FastAPI startup, the lifespan function loads `Settings` and initializes the
-security pipeline, response cache, metrics collector, and `ProductionAgent`.
-Health checks expose whether the agent, security pipeline, and cache were
-initialized. Metrics and cache-statistics endpoints expose their respective
-in-process summaries.
-
-The chat request consists of `message` and an optional `thread_id`. The
-identifier is echoed in the response and included in logs, but it is not used
-to restore or persist conversation state. Each graph invocation starts with a
-single `HumanMessage`.
-
-## Failure Handling
-
-- Input security rejection results in HTTP `400`.
-- SlowAPI emits HTTP `429` when the remote IP exceeds `RATE_LIMIT`.
-- A primary-model exception routes to the fallback model only when
-  `retry_count < MAX_RETRIES`; the implementation performs one fallback call,
-  rather than repeated retries.
-- If the fallback fails, the agent returns a controlled user-facing error
-  response marked `error_handler`.
-- An exception escaping `agent.invoke` results in HTTP `500` and an error
-  metric.
-
-## Deployment Considerations
-
-The current design is suitable for a single-process development or small-scale
-deployment. Production scaling needs explicit replacements for process-local
-components:
-
-| Current behavior | Production direction |
+| Module | Responsibility |
 | --- | --- |
-| In-memory cache | Redis or another shared cache with TTL and eviction controls. |
-| In-memory metrics | Prometheus/OpenTelemetry metrics exported to a monitoring backend. |
-| Per-process rate-limit storage | Shared limiter storage such as Redis. |
-| Stdout JSON logs | Centralized log aggregation with request correlation. |
-| No conversation persistence | A durable conversation store and LangGraph checkpointer, if multi-turn state is required. |
+| `app/main.py` | HTTP routes, startup, status codes |
+| `app/agent.py` | The LangGraph question-answering flow, model fallback, citation check, daily budget |
+| `app/security.py` | Injection patterns, personal-data masking, output filter |
+| `app/rag/fetch.py` | Downloads the consolidated laws and parses them into `data/corpus/*.jsonl` |
+| `app/rag/chunking.py` | Splits articles into passages (read and cited) and snippets (searched) |
+| `app/rag/store.py` | Postgres schema, ingestion, vector search, BM25 |
+| `app/rag/retriever.py` | Rank fusion, reranking, one result per passage |
+| `app/rag/encoders.py` | Local ONNX embedding and reranking models |
+| `app/cache.py`, `app/monitoring.py` | Answer cache; JSON logs and metrics |
+| `evals/` | Benchmark questions and scripts |
 
+## A chat request
+
+1. **Validate and rate limit** per client IP.
+2. **Check the input.** Suspected injection returns `400`. Personal data is masked here, before
+   anything is logged, traced, stored or sent to a model.
+3. **Condense.** With earlier turns, a model rewrites the message as a standalone question.
+4. **Cache lookup** by standalone question, corpus version and model.
+5. **Retrieve.** Vector and BM25 search each return 20 snippets. Their ranks are fused, the best
+   20 are reranked, and the top 8 distinct passages are kept. If even the best scores below
+   `MIN_RELEVANCE`, the question is refused without calling a model.
+6. **Generate** with the primary model, then the fallback if that fails.
+7. **Check citations.** Markers that match no passage are removed. If none are left, the answer
+   is replaced by a refusal.
+8. **Finish.** The turn is cached and added to the conversation.
+
+## Data
+
+`data/corpus/*.jsonl` is committed, so builds are reproducible and don't depend on EUR-Lex.
+Ingestion replaces everything in one transaction and does nothing if the corpus version (a hash
+of the text and the embedding model) is already stored.
+
+There is deliberately no vector index. An exact scan over about 2,000 snippets takes a few
+milliseconds and cannot miss results. Past roughly 100,000 snippets, add HNSW and measure the
+recall it costs.
+
+BM25 is computed in SQL from a postings table because Postgres's `ts_rank` has no notion of word
+rarity. Postgres still does the tokenising and stemming.
+
+## Failure handling
+
+| Failure | Result |
+| --- | --- |
+| Primary model fails | Fallback model answers |
+| Both fail, or no key is set | `503`, counted as an error, not cached, not added to the conversation |
+| Daily call limit reached | `503`; cached answers and `/search` keep working |
+| Database down | `/health` returns `503` |
+| Corpus not ingested | The app refuses to start and says which command to run |
+
+Provider error messages can repeat the prompt, so only the error type is logged.
+
+## Security
+
+- The model has no tools and sees only public legal text and the user's own question, so a
+  successful injection can at worst produce a bad answer for the person who attempted it.
+- Knowing a `thread_id` is enough to continue that conversation. Ids must be UUIDs and are random
+  by default. Add authentication before storing anything sensitive.
+- The chat page inserts model output as text, never as HTML.
+- `/search` takes its query in the URL, which web servers usually log. It is not masked.
+- Behind a proxy, start uvicorn with `--proxy-headers` and `--forwarded-allow-ips`. Otherwise
+  all visitors share one rate limit.
+
+## Scaling
+
+The cache, metrics, rate limits and daily budget live in memory. With more than one replica, move
+them to Redis and export metrics to Prometheus. Conversations are already in Postgres, but nothing
+deletes old ones yet. Reranking is the slowest retrieval step (about 270 ms on 4 CPU cores).
